@@ -1,0 +1,43 @@
+name: MPINGO failure annotation diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/depmap_failure_annotation_diagnostic.yml']
+permissions:
+  checks: read
+  actions: read
+  contents: read
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve original check run and failure annotation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostic
+          repo="peterDataScientia/MPINGO"
+          check_id=161109390189
+          gh api "repos/$repo/check-runs/$check_id" > diagnostic/check_run.json
+          gh api "repos/$repo/check-runs/$check_id/annotations?per_page=100" > diagnostic/annotations.json
+          echo "CHECK_RUN_METADATA"
+          jq '{id,name,head_sha,status,conclusion,started_at,completed_at,output}' diagnostic/check_run.json
+          echo "EXACT_FAILURE_ANNOTATIONS"
+          jq '.' diagnostic/annotations.json
+          jq -e 'type == "array" and length > 0' diagnostic/annotations.json >/dev/null
+          expected=$(jq '.output.annotations_count' diagnostic/check_run.json)
+          actual=$(jq 'length' diagnostic/annotations.json)
+          test "$expected" -eq "$actual"
+          echo "ANNOTATION_COUNT_VERIFIED=$actual"
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpingo-check-161109390189-diagnostic
+          path: diagnostic/
+          if-no-files-found: warn
+          retention-days: 14
