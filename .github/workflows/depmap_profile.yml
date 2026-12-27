@@ -1,0 +1,99 @@
+name: DepMap 26Q3 profiling and TNBC identification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/depmap_profile.yml']
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: google-github-actions/auth@v3
+        id: auth
+        with:
+          workload_identity_provider: projects/264641015590/locations/global/workloadIdentityPools/mpingo-github-pool/providers/github-actions
+          service_account: mpingo-depmap-reader@mpingo-519010.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Profile verified datasets
+        env:
+          DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          mkdir -p qc
+          python - <<'PY'
+          import os, urllib.request, hashlib, csv, json, tempfile, collections, math, re
+          from pathlib import Path
+          files=[
+            ("Model.csv","12dgXliaNkt0zr0ojVXfzUwjHn6XUDY3L",789805,"a7423dbf345fcf5a822ab5fc7e854e5c"),
+            ("CRISPRGeneEffect.csv","1kZ9_BchESBwVnbNbaMpFoD-dc2o6HkSp",497139964,"a0a87b48137996f620437604b8c2eb79"),
+            ("CRISPRGeneDependency.csv","1NQJr_y0IiBPGSAZiLK8_SypsJNJ3Bm4H",488244927,"2c55c5a3e7ad07b7361e57a0e8cfb155"),
+            ("CRISPRInferredCommonEssentials.csv","1ze8fITVETjDqgkIgTqGxgwRgFj8UIPaC",31014,"bddcb939612c2c05fd6b22c48a14317c")]
+          report={}; ids={}; genes={}; breast=[]; models=[]; missing_tokens={"","na","nan","null","n/a"}
+          with tempfile.TemporaryDirectory() as tmp:
+            for name,fid,size,expected in files:
+              p=Path(tmp)/name
+              req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/"+fid+"?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+              h=hashlib.md5(); n=0
+              with urllib.request.urlopen(req,timeout=120) as r,p.open("wb") as f:
+                while chunk:=r.read(1048576):
+                  h.update(chunk); n+=len(chunk); f.write(chunk)
+              if n!=size or h.hexdigest()!=expected: raise ValueError("Integrity failure "+name)
+              with p.open(encoding="utf-8-sig",newline="") as f:
+                reader=csv.reader(f); header=next(reader); counts=[0]*len(header); seen=collections.Counter(); rows=0; invalid=0; outside=0; low=None; high=None; row_missing={}
+                matrix=name.startswith("CRISPRGene")
+                for row in reader:
+                  if len(row)!=len(header): raise ValueError("Malformed row "+name)
+                  rows+=1; seen[row[0]]+=1; rm=0
+                  for i,v in enumerate(row):
+                    if v.strip().lower() in missing_tokens:
+                      counts[i]+=1
+                      if i>0: rm+=1
+                    elif matrix and i>0:
+                      try:
+                        x=float(v)
+                        if not math.isfinite(x): invalid+=1; continue
+                        low=x if low is None else min(low,x); high=x if high is None else max(high,x)
+                        if name=="CRISPRGeneDependency.csv" and not 0<=x<=1: outside+=1
+                      except ValueError: invalid+=1
+                  if matrix: row_missing[row[0]]=rm
+                  if name=="Model.csv":
+                    d=dict(zip(header,row)); models.append(d)
+                    if "breast" in " ".join(d.get(k,"") for k in ["OncotreeLineage","OncotreePrimaryDisease","OncotreeSubtype"]).lower() or re.sub("[^A-Z0-9]","",d.get("CellLineName","").upper()) in {"MDAMB231","MDAMB468"}: breast.append(d)
+                ids[name]=set(seen); genes[name]=set(header[1:]) if matrix else set()
+                report[name]={"rows":rows,"columns":len(header),"headers":header if not matrix else header[:10],"duplicate_first_column_rows":sum(v-1 for v in seen.values()),"duplicate_headers":len(header)-len(set(header)),"missing_cells":sum(counts),"missing_fraction":sum(counts)/(rows*len(header)) if rows else None,"columns_with_missing":sum(c>0 for c in counts),"invalid_numeric":invalid,"numeric_min":low,"numeric_max":high,"dependency_outside_0_1":outside}
+                if matrix:
+                  report[name]["missing_gene_values"]=sum(counts[1:])
+                  report[name]["missing_gene_fraction"]=sum(counts[1:])/(rows*(len(header)-1)) if rows else None
+                  with open("qc/"+name+".row_missing.csv","w",newline="") as out:
+                    w=csv.writer(out); w.writerow(["ModelID","missing_gene_values"]); w.writerows(row_missing.items())
+                with open("qc/"+name+".column_missing.csv","w",newline="") as out:
+                  w=csv.writer(out); w.writerow(["column","missing"]); w.writerows(zip(header,counts))
+              print(name,json.dumps(report[name]),flush=True)
+          a="CRISPRGeneEffect.csv"; b="CRISPRGeneDependency.csv"
+          report["cross_dataset"]={"shared_models":len(ids[a]&ids[b]),"effect_only_models":len(ids[a]-ids[b]),"dependency_only_models":len(ids[b]-ids[a]),"shared_gene_headers":len(genes[a]&genes[b]),"effect_only_genes":len(genes[a]-genes[b]),"dependency_only_genes":len(genes[b]-genes[a]),"effect_models_missing_metadata":sorted(ids[a]-ids["Model.csv"]),"dependency_models_missing_metadata":sorted(ids[b]-ids["Model.csv"])}
+          candidates=[]
+          for d in breast:
+            mid=d.get("ModelID","")
+            name=d.get("CellLineName","")
+            normalized=re.sub("[^A-Z0-9]","",name.upper())
+            evidence={k:v for k,v in d.items() if re.search(r"triple[ -]?negative|\bTNBC\b",v,re.I)}
+            candidates.append({**d,"in_gene_effect":mid in ids[a],"in_gene_dependency":mid in ids[b],"explicit_tnbc_metadata":json.dumps(evidence),"prespecified_line":normalized in {"MDAMB231","MDAMB468"}})
+          fields=list(models[0])+["in_gene_effect","in_gene_dependency","explicit_tnbc_metadata","prespecified_line"]
+          with open("qc/breast_model_candidates.csv","w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows(candidates)
+          report["breast_candidates"]={"count":len(candidates),"explicit_tnbc_count":sum(c["explicit_tnbc_metadata"]!="{}" for c in candidates),"prespecified_lines":[c for c in candidates if c["prespecified_line"]]}
+          Path("qc/profile.json").write_text(json.dumps(report,indent=2))
+          print("CROSS_DATASET",json.dumps(report["cross_dataset"]))
+          print("BREAST_CANDIDATES",json.dumps(report["breast_candidates"]))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: depmap-26q3-profile
+          path: qc/
+          retention-days: 14
