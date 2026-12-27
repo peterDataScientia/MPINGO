@@ -59,7 +59,7 @@ jobs:
                   headers[name]=header; masks[name]={}
                   for row in reader:
                     if len(row)!=len(header)+1 or row[0] in masks[name]: raise ValueError("Malformed or duplicate row")
-                    masks[name][row[0]]]={i for i,v in enumerate(row[1:]) if v.strip().lower() in missing}
+                    masks[name][row[0]]={i for i,v in enumerate(row[1:]) if v.strip().lower() in missing}
           a="CRISPRGeneEffect.csv"; b="CRISPRGeneDependency.csv"
           if set(headers[a])!=set(headers[b]): raise ValueError("Gene mismatch")
           if headers[a]!=headers[b]:
