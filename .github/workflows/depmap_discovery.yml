@@ -1,5 +1,8 @@
 name: DepMap Discovery
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/depmap_discovery.yml']
   workflow_dispatch:
     inputs:
       release:
@@ -20,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify catalog and metadata (no dependency analysis)
         env:
-          DEPMAP_RELEASE: ${{ inputs.release }}
+          DEPMAP_RELEASE: ${{ inputs.release || 'latest' }}
         run: |
           python3 --version
           df -h .
