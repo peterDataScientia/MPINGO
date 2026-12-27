@@ -1,0 +1,224 @@
+name: DepMap 26Q3 CRISPR library identity
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/depmap_tnbc_library_identity.yml']
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  curate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: google-github-actions/auth@v3
+        id: auth
+        with:
+          workload_identity_provider: projects/264641015590/locations/global/workloadIdentityPools/mpingo-github-pool/providers/github-actions
+          service_account: mpingo-depmap-reader@mpingo-519010.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Curate cohort and compare missing positions
+        env:
+          DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          mkdir -p qc
+          python - <<'PY'
+          import os, urllib.request, hashlib, csv, json, tempfile, re, collections, math
+          from pathlib import Path
+          files=[
+            ("Model.csv","12dgXliaNkt0zr0ojVXfzUwjHn6XUDY3L",789805,"a7423dbf345fcf5a822ab5fc7e854e5c"),
+            ("CRISPRGeneEffect.csv","1kZ9_BchESBwVnbNbaMpFoD-dc2o6HkSp",497139964,"a0a87b48137996f620437604b8c2eb79"),
+            ("CRISPRGeneDependency.csv","1NQJr_y0IiBPGSAZiLK8_SypsJNJ3Bm4H",488244927,"2c55c5a3e7ad07b7361e57a0e8cfb155")]
+          missing={"","na","nan","null","n/a"}
+          masks={}; headers={}; candidates=[]; broad=[]; report={}
+          with tempfile.TemporaryDirectory() as tmp:
+            for name,fid,size,expected in files:
+              p=Path(tmp)/name
+              req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/"+fid+"?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+              h=hashlib.md5(); n=0
+              with urllib.request.urlopen(req,timeout=120) as r,p.open("wb") as f:
+                while chunk:=r.read(1048576):
+                  h.update(chunk); n+=len(chunk); f.write(chunk)
+              if n!=size or h.hexdigest()!=expected: raise ValueError("Integrity failure "+name)
+              with p.open(encoding="utf-8-sig",newline="") as f:
+                if name=="Model.csv":
+                  for d in csv.DictReader(f):
+                    if "breast" not in " ".join(d.get(k,"") for k in ["OncotreeLineage","OncotreePrimaryDisease","OncotreeSubtype"]).lower(): continue
+                    evidence={k:v for k,v in d.items() if re.search(r"triple[ -]?negative|\bTNBC\b",v,re.I)}
+                    if not evidence: continue
+                    broad.append(d["ModelID"])
+                    subtype=d.get("ModelSubtypeFeatures","")
+                    explicit=bool(re.search(r"triple[ -]?negative|\bTNBC\b",subtype,re.I))
+                    candidates.append({"ModelID":d["ModelID"],"CellLineName":d["CellLineName"],"PatientID":d["PatientID"],"ModelType":d.get("ModelType",""),"ModelSubtypeFeatures":subtype,"PatientSubtypeFeatures":d.get("PatientSubtypeFeatures",""),"EngineeredModel":d.get("EngineeredModel",""),"EngineeredModelDetails":d.get("EngineeredModelDetails",""),"evidence":json.dumps(evidence),"explicit_model_subtype":explicit})
+                else:
+                  reader=csv.reader(f); header=next(reader)[1:]
+                  if len(header)!=len(set(header)): raise ValueError("Duplicate gene headers")
+                  headers[name]=header; masks[name]={}
+                  for row in reader:
+                    if len(row)!=len(header)+1 or row[0] in masks[name]: raise ValueError("Malformed or duplicate row")
+                    masks[name][row[0]]={i for i,v in enumerate(row[1:]) if v.strip().lower() in missing}
+          a="CRISPRGeneEffect.csv"; b="CRISPRGeneDependency.csv"
+          if set(headers[a])!=set(headers[b]): raise ValueError("Gene mismatch")
+          if headers[a]!=headers[b]:
+            mapping={i:headers[a].index(g) for i,g in enumerate(headers[b])}
+            masks[b]={k:{mapping[i] for i in v} for k,v in masks[b].items()}
+          shared=set(masks[a])&set(masks[b]); ng=len(headers[a])
+          def concordance(model_ids):
+            model_ids=list(model_ids)
+            ma=sum(len(masks[a][m]) for m in model_ids); mb=sum(len(masks[b][m]) for m in model_ids)
+            both=sum(len(masks[a][m]&masks[b][m]) for m in model_ids)
+            return {"models":len(model_ids),"genes":ng,"cells_per_matrix":len(model_ids)*ng,"effect_missing":ma,"dependency_missing":mb,"both_missing":both,"effect_only_missing":ma-both,"dependency_only_missing":mb-both,"missing_masks_identical":ma==mb==both,"effect_missing_fraction":ma/(len(model_ids)*ng) if model_ids else None,"dependency_missing_fraction":mb/(len(model_ids)*ng) if model_ids else None}
+          eligible=[]
+          for d in candidates:
+            m=d["ModelID"]; d["in_effect"]=m in masks[a]; d["in_dependency"]=m in masks[b]
+            reasons=[]
+            if not d["explicit_model_subtype"]: reasons.append("No explicit TNBC in ModelSubtypeFeatures")
+            if d["ModelType"].strip().lower()!="cell line": reasons.append("Not labelled Cell Line")
+            if m not in shared: reasons.append("Missing one or both CRISPR matrices")
+            d["provisional_eligible"]=not reasons; d["exclusion_reason"]="; ".join(reasons)
+            d["effect_missing"]=len(masks[a][m]) if m in masks[a] else ""
+            d["dependency_missing"]=len(masks[b][m]) if m in masks[b] else ""
+            d["both_missing"]=len(masks[a][m]&masks[b][m]) if m in shared else ""
+            if not reasons: eligible.append(m)
+          with open("qc/tnbc_candidate_audit.csv","w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=list(candidates[0])); w.writeheader(); w.writerows(candidates)
+          with open("qc/tnbc_provisional_cohort.csv","w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=list(candidates[0])); w.writeheader(); w.writerows(d for d in candidates if d["provisional_eligible"])
+          with open("qc/tnbc_gene_missingness.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["gene","effect_missing","dependency_missing","both_missing","cohort_size"])
+            for i,g in enumerate(headers[a]):
+              w.writerow([g,sum(i in masks[a][m] for m in eligible),sum(i in masks[b][m] for m in eligible),sum(i in masks[a][m] and i in masks[b][m] for m in eligible),len(eligible)])
+          refs=[m for m in ["ACH-000768","ACH-000849"] if m in shared]
+          patient_counts=collections.Counter(d["PatientID"] for d in candidates if d["provisional_eligible"] and d["PatientID"])
+          report={"broad_tnbc_candidates":len(candidates),"broad_with_both_crispr":sum(d["in_effect"] and d["in_dependency"] for d in candidates),"provisional_eligible":len(eligible),"exclusion_reasons":dict(collections.Counter(d["exclusion_reason"] for d in candidates if not d["provisional_eligible"])),"repeated_patient_ids":{k:v for k,v in patient_counts.items() if v>1},"eligible_engineered_model_flags":dict(collections.Counter(d["EngineeredModel"] for d in candidates if d["provisional_eligible"])),"global_missing_concordance":concordance(shared),"cohort_missing_concordance":concordance(eligible),"reference_lines_missing_concordance":concordance(refs),"reference_lines":[d for d in candidates if d["ModelID"] in refs],"cohort_models":[{"ModelID":d["ModelID"],"CellLineName":d["CellLineName"],"subtype":d["ModelSubtypeFeatures"]} for d in candidates if d["provisional_eligible"]]}
+          if len(eligible)!=25: raise ValueError("Unexpected cohort size; review eligibility")
+          histogram=collections.Counter()
+          ref_hist=collections.Counter()
+          ref_sets=[masks[a][m] for m in refs]
+          if len(ref_sets)!=2: raise ValueError("Reference models missing")
+          with open("qc/gene_coverage.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["gene","available_models","missing_models","coverage_fraction","MDA_MB_231_available","MDA_MB_468_available"])
+            for i,g in enumerate(headers[a]):
+              n=sum(i not in masks[a][m] and i not in masks[b][m] for m in eligible)
+              histogram[n]+=1
+              r=[i not in masks[a][m] and i not in masks[b][m] for m in refs]
+              ref_hist[sum(r)]+=1
+              w.writerow([g,n,len(eligible)-n,n/len(eligible),*r])
+          coverage={"cohort_size":len(eligible),"genes":ng,"complete":histogram[len(eligible)],"partial":sum(v for k,v in histogram.items() if 0<k<len(eligible)),"all_missing":histogram[0],"coverage_histogram":{str(k):histogram[k] for k in range(len(eligible)+1)},"reference_both_available":ref_hist[2],"reference_one_available":ref_hist[1],"reference_neither_available":ref_hist[0],"available_at_least":{str(k):sum(v for n,v in histogram.items() if n>=k) for k in [1,5,10,15,20,23,24,25]}}
+          assert sum(histogram.values())==ng
+          assert sum((len(eligible)-k)*v for k,v in histogram.items())==report["cohort_missing_concordance"]["both_missing"]+report["cohort_missing_concordance"]["effect_only_missing"]+report["cohort_missing_concordance"]["dependency_only_missing"]
+          Path("qc/gene_coverage_summary.json").write_text(json.dumps(coverage,indent=2))
+          print("GENE_COVERAGE",json.dumps(coverage),flush=True)
+          fid="1ze8fITVETjDqgkIgTqGxgwRgFj8UIPaC"
+          req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/"+fid+"?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+          with urllib.request.urlopen(req,timeout=120) as r: raw=r.read()
+          if len(raw)!=31014 or hashlib.md5(raw).hexdigest()!="bddcb939612c2c05fd6b22c48a14317c": raise ValueError("Essentials integrity failure")
+          import io
+          essentials={r["Essentials"].strip() for r in csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))}
+          def gene_id(g):
+            m=re.search(r"\((\d+)\)$",g.strip())
+            return m.group(1) if m else None
+          def symbol(g): return re.sub(r"\s*\(\d+\)$","",g.strip())
+          gene_headers=headers[a]
+          by_id=collections.defaultdict(list); by_symbol=collections.defaultdict(list)
+          for i,g in enumerate(gene_headers):
+            if gene_id(g): by_id[gene_id(g)].append(i)
+            by_symbol[symbol(g)].append(i)
+          matched=set(); unmatched=[]; ambiguous=[]; match_methods=collections.Counter()
+          for e in sorted(essentials):
+            if e in gene_headers: ix=[gene_headers.index(e)]; method="exact_header"
+            elif gene_id(e): ix=by_id.get(gene_id(e),[]); method="entrez_id"
+            else: ix=by_symbol.get(symbol(e),[]); method="unique_symbol"
+            if len(ix)==1: matched.add(ix[0]); match_methods[method]+=1
+            elif ix: ambiguous.append(e)
+            else: unmatched.append(e)
+          ordered=sorted(eligible)
+          names={d["ModelID"]:d["CellLineName"] for d in candidates}
+          patterns=collections.Counter(); pattern_ess=collections.Counter(); global_coverage=collections.Counter(); model_counts=collections.Counter(); group_ess=collections.Counter(); group_counts=collections.Counter()
+          global_missing=collections.Counter(i for m in shared for i in masks[a][m]|masks[b][m])
+          with open("qc/missing_gene_patterns.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["gene","tnbc_available","global_available","common_essential_matched","missing_tnbc_model_ids"])
+            for i,g in enumerate(gene_headers):
+              pattern=tuple(m for m in ordered if i in masks[a][m] or i in masks[b][m])
+              n=len(ordered)-len(pattern); group_counts[n]+=1
+              if i in matched: group_ess[n]+=1
+              if pattern:
+                patterns[pattern]+=1
+                if i in matched: pattern_ess[pattern]+=1
+                model_counts.update(pattern)
+                if n==0: global_coverage[len(shared)-global_missing[i]]+=1
+                w.writerow([g,n,len(shared)-global_missing[i],i in matched,";".join(pattern)])
+          with open("qc/missingness_patterns.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["missing_models","gene_count","common_essential_count","model_ids","cell_lines"])
+            for p,n in patterns.most_common(): w.writerow([len(p),n,pattern_ess[p],";".join(p),";".join(names[m] for m in p)])
+          with open("qc/essential_mapping_exceptions.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["entry","status"]); w.writerows((e,"unmatched") for e in unmatched); w.writerows((e,"ambiguous") for e in ambiguous)
+          investigation={"essential_entries":len(essentials),"matched_unique_genes":len(matched),"match_methods":dict(match_methods),"unmatched":len(unmatched),"ambiguous":len(ambiguous),"coverage_groups":[{"available":n,"genes":group_counts[n],"common_essential_matched":group_ess[n]} for n in sorted(group_counts)],"tnbc_all_missing_global_availability":dict(sorted(global_coverage.items())),"distinct_missing_patterns":len(patterns),"largest_patterns":[{"genes":n,"missing_models":len(p),"cell_lines":[names[m] for m in p],"common_essential_matched":pattern_ess[p]} for p,n in patterns.most_common(15)],"per_model_missing":[{"ModelID":m,"cell_line":names[m],"missing":model_counts[m]} for m in ordered],"interpretation_limit":"Descriptive patterns only; missingness mechanism requires release documentation or screen-level evidence."}
+          Path("qc/missingness_investigation.json").write_text(json.dumps(investigation,indent=2))
+          print("MISSINGNESS_INVESTIGATION",json.dumps(investigation),flush=True)
+          req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/1KAs9PVITTB6SfEt35boahk10qnA_bRkB?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+          with urllib.request.urlopen(req,timeout=120) as r: screen_raw=r.read()
+          assert len(screen_raw)==41721 and hashlib.md5(screen_raw).hexdigest()=="6404965dd045c53d8df645a53643e39a"
+          reader=csv.DictReader(io.StringIO(screen_raw.decode("utf-8-sig")))
+          screen_fields=reader.fieldnames; screen_rows=list(reader)
+          model_col=next((k for k in screen_fields if re.sub(r"[^a-z]","",k.lower())=="modelid"),None)
+          if model_col is None: raise ValueError("No ModelID column: "+str(screen_fields))
+          cohort_screens=[r for r in screen_rows if r[model_col] in ordered]
+          by_model=collections.defaultdict(list)
+          for r in cohort_screens: by_model[r[model_col]].append(r)
+          with open("qc/tnbc_screen_map.csv","w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=screen_fields); w.writeheader(); w.writerows(cohort_screens)
+          screen_profile={"headers":screen_fields,"rows":len(screen_rows),"cohort_rows":len(cohort_screens),"cohort_models_mapped":len(by_model),"unmapped_models":[m for m in ordered if m not in by_model],"column_profiles":{k:{"missing":sum(not (r.get(k) or "").strip() for r in screen_rows),"unique":len({r.get(k) for r in screen_rows}),"cohort_values":dict(collections.Counter(str(r.get(k)) for r in cohort_screens)) if len({r.get(k) for r in cohort_screens})<=30 else None} for k in screen_fields},"model_screen_records":[{"model":m,"cell_line":names[m],"missing_genes":model_counts[m],"screens":by_model[m]} for m in ordered],"interpretation_limit":"Screen metadata associations do not establish causal missingness or guide coverage."}
+          Path("qc/screen_map_profile.json").write_text(json.dumps(screen_profile,indent=2))
+          print("SCREEN_MAP_PROFILE",json.dumps(screen_profile),flush=True)
+          req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/1xw4V8IHlaq-PdNeZ6LqZ6WOsugcSdvI7?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+          with urllib.request.urlopen(req,timeout=120) as r: seq_raw=r.read()
+          assert len(seq_raw)==412684 and hashlib.md5(seq_raw).hexdigest()=="bd72a0ad49aafcf55ec8022c8fe5abe4"
+          reader=csv.DictReader(io.StringIO(seq_raw.decode("utf-8-sig")))
+          fields=reader.fieldnames; rows=list(reader)
+          def col(key): return next((k for k in fields if re.sub(r"[^a-z]","",k.lower())==key),None)
+          sc=col("screenid"); lib=col("library"); qc=col("passesqc"); exc=col("excludefromcrisprcombined")
+          profile={"headers":fields,"rows":len(rows),"bytes":len(seq_raw),"md5":hashlib.md5(seq_raw).hexdigest(),"columns":{k:{"missing":sum(not (r.get(k) or "").strip() for r in rows),"unique":len({r.get(k) for r in rows})} for k in fields},"join_column":sc,"library_column":lib,"qc_column":qc,"exclusion_column":exc}
+          Path("qc/sequence_schema.json").write_text(json.dumps(profile,indent=2))
+          print("SEQUENCE_SCHEMA",json.dumps(profile),flush=True)
+          if not sc or not lib: raise ValueError("Required screen/library column absent; inspect schema artifact")
+          sid=next(k for k in screen_fields if re.sub(r"[^a-z]","",k.lower())=="screenid")
+          screen_to_model={r[sid]:r[model_col] for r in screen_rows}
+          assert len(screen_to_model)==len(screen_rows)
+          seq_by_screen=collections.defaultdict(list)
+          suffix_libraries=collections.defaultdict(collections.Counter)
+          for r in rows:
+            seq_by_screen[r[sc]].append(r)
+            suffix_libraries[r[sc].rsplit(".",1)[-1]][r[lib]]+=1
+          cohort_seq=[]; model_summary=[]; library_groups=collections.defaultdict(list)
+          for m in ordered:
+            screens=[r[sid] for r in by_model[m]]
+            sr=[r for s in screens for r in seq_by_screen[s]]
+            libs=sorted({r[lib] for r in sr if r[lib]})
+            group=" + ".join(libs) or "UNMAPPED"
+            library_groups[group].append(m)
+            for r in sr: cohort_seq.append(dict(r,JoinedModelID=m))
+            model_summary.append({"ModelID":m,"cell_line":names[m],"screens":screens,"unmapped_screens":[s for s in screens if not seq_by_screen[s]],"libraries":libs,"sequence_records":len(sr),"qc_values":dict(collections.Counter(r[qc] for r in sr)) if qc else None,"exclusion_values":dict(collections.Counter(r[exc] for r in sr)) if exc else None,"missing_genes":model_counts[m]})
+          with open("qc/tnbc_sequence_records.csv","w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=fields+["JoinedModelID"]); w.writeheader(); w.writerows(cohort_seq)
+          with open("qc/library_gene_coverage.csv","w",newline="") as f:
+            w=csv.writer(f); w.writerow(["gene","library_group","models","available","missing"])
+            for i,g in enumerate(gene_headers):
+              for group,ms in sorted(library_groups.items()):
+                n=sum(i in masks[a][m] or i in masks[b][m] for m in ms)
+                w.writerow([g,group,len(ms),len(ms)-n,n])
+          result={"suffix_library_sequence_counts":{k:dict(v) for k,v in suffix_libraries.items()},"cohort_sequence_records":len(cohort_seq),"models":model_summary,"library_groups":{k:{"models":len(v),"missing_counts":dict(collections.Counter(model_counts[m] for m in v))} for k,v in library_groups.items()},"qc_values":dict(collections.Counter(r[qc] for r in rows)) if qc else None,"exclusion_values":dict(collections.Counter(r[exc] for r in rows)) if exc else None,"interpretation_limit":"Library groups use all mapped sequence records, not only QC-passing records. Descriptive association, not causal guide coverage."}
+          Path("qc/library_identity.json").write_text(json.dumps(result,indent=2))
+          print("LIBRARY_IDENTITY",json.dumps(result),flush=True)
+          Path("qc/cohort_report.json").write_text(json.dumps(report,indent=2))
+          print("COHORT_REPORT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: depmap-26q3-tnbc-library-identity
+          path: qc/
+          retention-days: 14
