@@ -1,0 +1,36 @@
+name: DepMap Discovery
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Public release (latest or e.g. 26Q3)'
+        required: true
+        default: latest
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mpingo-depmap-discovery
+  cancel-in-progress: false
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify catalog and metadata (no dependency analysis)
+        env:
+          DEPMAP_RELEASE: ${{ inputs.release }}
+        run: |
+          python3 --version
+          df -h .
+          free -h
+          python3 scripts/depmap_discovery.py
+      - name: Upload discovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: depmap-discovery-${{ github.run_id }}
+          path: results/discovery/
+          if-no-files-found: error
+          retention-days: 14
