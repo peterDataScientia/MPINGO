@@ -1,0 +1,63 @@
+name: DepMap 26Q3 Google Drive integration test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/depmap_drive_test.yml']
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: google-github-actions/auth@v3
+        id: auth
+        with:
+          workload_identity_provider: projects/264641015590/locations/global/workloadIdentityPools/mpingo-github-pool/providers/github-actions
+          service_account: mpingo-depmap-reader@mpingo-519010.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+          create_credentials_file: false
+      - name: Download and verify four datasets
+        env:
+          DRIVE_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          python - <<'PY'
+          import os, urllib.request, hashlib, csv, json, tempfile
+          from pathlib import Path
+          files = [
+              ("CRISPRGeneEffect.csv","1kZ9_BchESBwVnbNbaMpFoD-dc2o6HkSp",497139964,"a0a87b48137996f620437604b8c2eb79"),
+              ("CRISPRGeneDependency.csv","1NQJr_y0IiBPGSAZiLK8_SypsJNJ3Bm4H",488244927,"2c55c5a3e7ad07b7361e57a0e8cfb155"),
+              ("Model.csv","12dgXliaNkt0zr0ojVXfzUwjHn6XUDY3L",789805,"a7423dbf345fcf5a822ab5fc7e854e5c"),
+              ("CRISPRInferredCommonEssentials.csv","1ze8fITVETjDqgkIgTqGxgwRgFj8UIPaC",31014,"bddcb939612c2c05fd6b22c48a14317c")]
+          report=[]
+          with tempfile.TemporaryDirectory() as tmp:
+              for name, fid, size, expected in files:
+                  req=urllib.request.Request("https://www.googleapis.com/drive/v3/files/"+fid+"?alt=media",headers={"Authorization":"Bearer "+os.environ["DRIVE_TOKEN"]})
+                  h=hashlib.md5()
+                  n=0
+                  p=Path(tmp)/name
+                  with urllib.request.urlopen(req,timeout=120) as r, p.open("wb") as f:
+                      while chunk:=r.read(1024*1024):
+                          h.update(chunk); n+=len(chunk); f.write(chunk)
+                  ok=n==size and h.hexdigest()==expected
+                  row={"file":name,"bytes":n,"md5":h.hexdigest(),"pass":ok}
+                  if ok:
+                      with p.open(encoding="utf-8-sig",newline="") as f:
+                          header=next(csv.reader(f))
+                      row["column_count"]=len(header)
+                      row["first_columns"]=header[:10]
+                  report.append(row)
+                  print(json.dumps(row),flush=True)
+          Path("depmap_drive_qc.json").write_text(json.dumps(report,indent=2))
+          if not all(r["pass"] for r in report): raise SystemExit("Integrity check failed")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: depmap-drive-qc
+          path: depmap_drive_qc.json
+          retention-days: 14
+          if-no-files-found: warn
